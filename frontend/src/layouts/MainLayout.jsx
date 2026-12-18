@@ -8,7 +8,7 @@ export default function MainLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   return (
-    <div className="flex min-h-screen flex-col bg-black text-white">
+    <div className="flex min-h-screen flex-col bg-[#05070e] text-white">
       <Navbar onToggleSidebar={() => setSidebarOpen((prev) => !prev)} />
 
       <div className="flex flex-1">
