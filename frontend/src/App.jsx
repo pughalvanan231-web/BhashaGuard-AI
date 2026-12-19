@@ -16,6 +16,7 @@ export default function App() {
           <Route path="/dashboard" element={<Dashboard />} />
           <Route path="/new-test" element={<NewTest />} />
           <Route path="/results" element={<TestResults />} />
+          <Route path="/results/:testId" element={<TestResults />} />
           <Route path="/reports" element={<Reports />} />
           <Route path="/settings" element={<Settings />} />
         </Route>

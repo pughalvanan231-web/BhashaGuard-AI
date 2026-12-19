@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -18,66 +19,13 @@ import Loading from '../components/Loading';
 import RecentTestsTable from '../components/RecentTestsTable';
 import StatCard from '../components/StatCard';
 import { useApiStatus } from '../hooks/useApiStatus';
-
-const demoStats = [
-  {
-    label: 'Total Tests',
-    value: '24',
-    subtitle: 'Sample demonstration count',
-    icon: Activity,
-  },
-  {
-    label: 'Models Tested',
-    value: '4',
-    subtitle: 'Sample models benchmarked',
-    icon: Cpu,
-  },
-  {
-    label: 'Languages Evaluated',
-    value: '4',
-    subtitle: 'English, Tamil, Hindi, Tanglish',
-    icon: Languages,
-  },
-  {
-    label: 'Average Reliability Score',
-    value: '81.5%',
-    subtitle: 'Sample parity score',
-    icon: ShieldCheck,
-  },
-];
+import { getTests } from '../services/testService';
 
 const demoLanguagePerformance = [
   { language: 'English', score: 92 },
   { language: 'Tamil', score: 78 },
   { language: 'Hindi', score: 83 },
   { language: 'Tanglish', score: 73 },
-];
-
-const demoRecentTests = [
-  {
-    id: 1,
-    testName: 'Healthcare Triage Parity Suite',
-    model: 'Model-A (Demo)',
-    languages: ['English', 'Tamil', 'Hindi'],
-    date: 'Dec 18, 2026',
-    status: 'Completed',
-  },
-  {
-    id: 2,
-    testName: 'Civic & Legal QA Stress Test',
-    model: 'Model-B (Demo)',
-    languages: ['English', 'Tanglish'],
-    date: 'Dec 17, 2026',
-    status: 'Completed',
-  },
-  {
-    id: 3,
-    testName: 'Safety Refusal Consistency Check',
-    model: 'Model-C (Demo)',
-    languages: ['English', 'Tamil', 'Hindi', 'Tanglish'],
-    date: 'Dec 16, 2026',
-    status: 'In Review',
-  },
 ];
 
 const demoIssues = [
@@ -112,7 +60,63 @@ const demoIssues = [
 ];
 
 export default function Dashboard() {
-  const { status, error, recheck } = useApiStatus();
+  const { status, error: healthError, recheck } = useApiStatus();
+  const [tests, setTests] = useState([]);
+  const [testsLoading, setTestsLoading] = useState(true);
+  const [testsError, setTestsError] = useState(null);
+
+  const loadTests = useCallback(async () => {
+    setTestsLoading(true);
+    setTestsError(null);
+    const result = await getTests();
+    if (result.ok) {
+      setTests(result.data);
+    } else {
+      setTestsError(result.error);
+    }
+    setTestsLoading(false);
+  }, []);
+
+  useEffect(() => {
+    loadTests();
+  }, [loadTests]);
+
+  const handleRefreshAll = () => {
+    recheck();
+    loadTests();
+  };
+
+  const uniqueModelsCount = new Set(tests.map((t) => t.model_name)).size;
+  const uniqueLanguagesCount = new Set(
+    tests.flatMap((t) => t.selected_languages || [])
+  ).size;
+
+  const stats = [
+    {
+      label: 'Total Tests',
+      value: testsError ? '—' : String(tests.length),
+      subtitle: 'Saved in PostgreSQL',
+      icon: Activity,
+    },
+    {
+      label: 'Models Tested',
+      value: testsError ? '—' : String(uniqueModelsCount),
+      subtitle: 'Distinct models in saved tests',
+      icon: Cpu,
+    },
+    {
+      label: 'Languages Evaluated',
+      value: testsError ? '—' : String(uniqueLanguagesCount),
+      subtitle: 'Distinct languages in saved tests',
+      icon: Languages,
+    },
+    {
+      label: 'Average Reliability Score',
+      value: '—',
+      subtitle: 'Pending AI evaluation engine',
+      icon: ShieldCheck,
+    },
+  ];
 
   return (
     <div className="space-y-6">
@@ -123,8 +127,7 @@ export default function Dashboard() {
             Welcome back, Developer
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Monitor multilingual GenAI reliability, parity scores, and evaluation
-            issues across Indian languages.
+            Monitor saved multilingual stress tests and preview parity metrics.
           </p>
         </div>
 
@@ -150,13 +153,15 @@ export default function Dashboard() {
             )}
             <button
               type="button"
-              onClick={recheck}
-              disabled={status === 'checking'}
-              aria-label="Recheck backend connection"
+              onClick={handleRefreshAll}
+              disabled={status === 'checking' || testsLoading}
+              aria-label="Refresh backend status and tests"
               className="rounded p-1 text-slate-400 transition hover:bg-slate-900 hover:text-white disabled:opacity-50"
             >
               <RefreshCw
-                className={`h-3.5 w-3.5 ${status === 'checking' ? 'animate-spin' : ''}`}
+                className={`h-3.5 w-3.5 ${
+                  status === 'checking' || testsLoading ? 'animate-spin' : ''
+                }`}
               />
             </button>
           </div>
@@ -171,36 +176,40 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Demonstration Data Notice */}
+      {/* Notice */}
       <div className="flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
         <p>
-          <span className="font-semibold">Demonstration Data:</span> The metrics,
-          charts, and test runs below use sample mock data for UI preview. Live
-          AI evaluation scoring is not yet connected.
+          <span className="font-semibold">Live DB + Demo Preview:</span> Test
+          counts and recent test rows come from PostgreSQL via FastAPI. The
+          chart and issue cards remain clearly labeled demonstration data until
+          the AI scoring engine is connected.
         </p>
       </div>
 
-      {status === 'checking' ? (
+      {status === 'checking' || testsLoading ? (
         <div className="rounded-xl border border-slate-800/80 bg-[#0a0d16] p-6">
-          <Loading label="Checking backend connection..." />
+          <Loading label="Loading dashboard data..." />
         </div>
       ) : (
         <>
-          {status === 'disconnected' && error && (
+          {(status === 'disconnected' || testsError) && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 px-4 py-3 text-xs text-rose-300">
-              Backend unreachable: {error}
+              Backend connection issue: {testsError || healthError}
             </div>
           )}
 
           {/* Statistics Cards */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {demoStats.map((stat) => (
+            {stats.map((stat) => (
               <StatCard key={stat.label} {...stat} />
             ))}
           </div>
 
-          {/* Language Performance Chart & Recent Issues */}
+          {/* Recent Testing Activity Table (Real DB) */}
+          <RecentTestsTable rows={tests} />
+
+          {/* Language Performance Chart & Recent Issues (Demo Data) */}
           <div className="grid gap-6 lg:grid-cols-5">
             <div className="lg:col-span-3">
               <LanguagePerformanceChart data={demoLanguagePerformance} />
@@ -209,9 +218,6 @@ export default function Dashboard() {
               <EvaluationIssuesList issues={demoIssues} />
             </div>
           </div>
-
-          {/* Recent Testing Activity Table */}
-          <RecentTestsTable rows={demoRecentTests} />
 
           {/* Navigate to Reports */}
           <div className="flex flex-col items-start justify-between gap-4 rounded-xl border border-slate-800/80 bg-[#0a0d16] p-5 sm:flex-row sm:items-center">
@@ -224,7 +230,7 @@ export default function Dashboard() {
                   Detailed Evaluation Reports
                 </h2>
                 <p className="text-xs text-slate-400">
-                  View and export full multilingual parity audit summaries.
+                  View saved test history and audit summaries.
                 </p>
               </div>
             </div>
