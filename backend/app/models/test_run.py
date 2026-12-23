@@ -21,6 +21,9 @@ class TestRun(Base):
         String(128), nullable=False, default="General Knowledge"
     )
     selected_languages: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    provider_name: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="ollama"
+    )
     model_name: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(
         String(50), nullable=False, default="pending"

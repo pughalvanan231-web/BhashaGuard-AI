@@ -13,16 +13,17 @@ class AIProviderResponse(BaseModel):
 
 
 class BaseAIProvider(ABC):
-    """Abstract base class for pluggable AI model providers."""
+    """Abstract base class for pluggable local and cloud AI model providers."""
 
     provider_name: str = "base"
 
     @abstractmethod
-    def generate(
+    async def generate(
         self,
         prompt: str,
         language: str,
         model_name: str,
+        system_instruction: str | None = None,
     ) -> AIProviderResponse:
-        """Generate a response for the given prompt and target language."""
+        """Asynchronously generate a response for the given prompt and target language."""
         raise NotImplementedError

@@ -10,25 +10,29 @@ from app.services.test_service import get_test_run_by_id
 _ERROR_STATUS_CODES = {
     "configuration_error": status.HTTP_503_SERVICE_UNAVAILABLE,
     "invalid_api_key": status.HTTP_503_SERVICE_UNAVAILABLE,
+    "connection_error": status.HTTP_503_SERVICE_UNAVAILABLE,
+    "model_not_found": status.HTTP_404_NOT_FOUND,
     "quota_exceeded": status.HTTP_429_TOO_MANY_REQUESTS,
     "timeout": status.HTTP_504_GATEWAY_TIMEOUT,
+    "unsupported_provider": status.HTTP_400_BAD_REQUEST,
 }
 
 
-def generate_and_save_response(
+async def generate_and_save_response(
     db: Session,
     payload: AIGenerateRequest,
 ) -> AIGenerateResponse:
     """
-    Retrieve TestRun, call AI provider for the requested language,
+    Retrieve TestRun, call the requested AI provider (ollama, gemini, or groq),
     and save only successful responses to TestResponse.
     """
     test_run = get_test_run_by_id(db, payload.test_id)
 
-    provider_result = generate_ai_response(
+    provider_result = await generate_ai_response(
         prompt=payload.prompt.strip(),
         language=payload.language,
         model_name=payload.model_name.strip(),
+        provider_name=payload.provider_name,
     )
 
     if (
@@ -64,7 +68,8 @@ def generate_and_save_response(
     return AIGenerateResponse(
         test_id=test_run.id,
         language=payload.language,
-        model_name=payload.model_name.strip(),
+        provider_name=provider_result.provider_name,
+        model_name=provider_result.model_name,
         generated_response=record.generated_response,
         status="success",
     )

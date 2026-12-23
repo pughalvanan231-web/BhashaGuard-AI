@@ -13,11 +13,11 @@ router = APIRouter(prefix="/models", tags=["Models"])
     summary="List Registered AI Models",
 )
 async def list_models() -> APIResponse[list[ModelInfo]]:
-    """Return available AI models configured for stress testing."""
+    """Return available AI models across Ollama, Gemini, and Groq."""
     return APIResponse(
         success=True,
         message="Registered AI models retrieved successfully.",
-        data=model_service.get_available_models(),
+        data=await model_service.get_available_models(),
     )
 
 

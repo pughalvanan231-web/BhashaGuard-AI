@@ -16,6 +16,7 @@ def create_test_run(db: Session, payload: TestRunCreate) -> TestRun:
             original_prompt=payload.original_prompt.strip(),
             category=payload.category.strip(),
             selected_languages=payload.selected_languages,
+            provider_name=payload.provider_name,
             model_name=payload.model_name.strip(),
             status="pending",
         )

@@ -67,7 +67,11 @@ export default function RecentTestsTable({ rows }) {
                       {row.test_name}
                     </td>
                     <td className="py-3.5 pr-4 text-slate-300">
-                      {row.model_name}
+                      <span className="capitalize">
+                        {row.provider_name || 'ollama'}
+                      </span>{' '}
+                      <span className="text-slate-500">/</span>{' '}
+                      <span>{row.model_name}</span>
                     </td>
                     <td className="py-3.5 pr-4">
                       <div className="flex flex-wrap gap-1.5">
