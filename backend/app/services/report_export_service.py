@@ -1,15 +1,15 @@
+import base64
 import csv
+from functools import lru_cache
+from html import escape
 import io
+import os
 from pathlib import Path
-from xml.sax.saxutils import escape
+import shutil
+import subprocess
+import tempfile
 
 from fastapi import status
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,27 +19,19 @@ from app.services import evaluation_service
 from app.services.test_service import get_test_run_by_id, list_test_responses
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-_UNICODE_FONT_REGISTERED = False
-_UNICODE_FONT_NAME = "Helvetica"
-
-
-def _ensure_pdf_font() -> str:
-    """Register a Unicode TTF/TTC font supporting Latin, Tamil, and Devanagari if available."""
-    global _UNICODE_FONT_REGISTERED, _UNICODE_FONT_NAME
-    if _UNICODE_FONT_REGISTERED:
-        return _UNICODE_FONT_NAME
-
-    _UNICODE_FONT_REGISTERED = True
-    nirmala = Path(r"C:\Windows\Fonts\Nirmala.ttc")
-    if nirmala.exists():
-        try:
-            pdfmetrics.registerFont(
-                TTFont("BhashaUnicode", str(nirmala), subfontIndex=0)
-            )
-            _UNICODE_FONT_NAME = "BhashaUnicode"
-        except Exception:
-            _UNICODE_FONT_NAME = "Helvetica"
-    return _UNICODE_FONT_NAME
+_DEFAULT_FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+_REQUIRED_FONTS = (
+    ("Noto Sans", "normal", "NotoSans-Regular.ttf"),
+    ("Noto Sans", "bold", "NotoSans-Bold.ttf"),
+    ("Noto Sans Tamil", "normal", "NotoSansTamil-Regular.ttf"),
+    ("Noto Sans Devanagari", "normal", "NotoSansDevanagari-Regular.ttf"),
+)
+_LANG_ATTR_MAP = {
+    "English": "en",
+    "Tamil": "ta",
+    "Hindi": "hi",
+    "Tanglish": "en-IN",
+}
 
 
 def sanitize_csv_cell(value: object) -> str:
@@ -60,6 +52,408 @@ def _fmt_score_csv(score: float | None) -> str:
 def _fmt_score_pdf(score: float | None) -> str:
     """Format numeric score for PDF; missing scores show N/A, never 0."""
     return "N/A" if score is None else str(score)
+
+
+def _ensure_sentence_end(text: str | None) -> str:
+    """Ensure a note string ends with sentence punctuation before appending another sentence."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned[-1] in ".!?":
+        return cleaned
+    return f"{cleaned}."
+
+
+def _get_font_dir() -> Path:
+    """Return the configured directory containing SIL OFL Noto font files."""
+    override = os.environ.get("BHASHAGUARD_FONT_DIR", "").strip()
+    return Path(override) if override else _DEFAULT_FONT_DIR
+
+
+@lru_cache(maxsize=4)
+def _build_font_face_css(font_dir_str: str) -> str:
+    """Load bundled SIL OFL Noto fonts as base64 @font-face CSS rules."""
+    font_dir = Path(font_dir_str)
+    missing = [filename for _, _, filename in _REQUIRED_FONTS if not (font_dir / filename).is_file()]
+    if missing:
+        raise AppError(
+            "Multilingual PDF export requires SIL OFL Noto fonts, which are missing: "
+            + ", ".join(missing),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    rules: list[str] = []
+    for family, weight, filename in _REQUIRED_FONTS:
+        font_bytes = (font_dir / filename).read_bytes()
+        encoded = base64.b64encode(font_bytes).decode("ascii")
+        rules.append(
+            f"@font-face {{\n"
+            f"  font-family: '{family}';\n"
+            f"  font-style: normal;\n"
+            f"  font-weight: {weight};\n"
+            f"  src: url('data:font/ttf;base64,{encoded}') format('truetype');\n"
+            f"}}"
+        )
+    return "\n".join(rules)
+
+
+def _find_chromium_executable() -> str | None:
+    """Locate a Chromium-based browser binary across Windows and Linux."""
+    env_bin = os.environ.get("BHASHAGUARD_PDF_BROWSER", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
+    for candidate in (
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "chrome",
+        "msedge",
+    ):
+        found = shutil.which(candidate)
+        if found:
+            return found
+
+    known_paths = (
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+    )
+    for path_str in known_paths:
+        if Path(path_str).is_file():
+            return path_str
+    return None
+
+
+def _render_with_playwright(html_content: str) -> bytes | None:
+    """Render HTML to PDF via Playwright Chromium (with HarfBuzz shaping) if available."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+
+    with sync_playwright() as p:
+        browser = None
+        last_err: Exception | None = None
+        for launch_kwargs in (
+            {"headless": True},
+            {"channel": "chrome", "headless": True},
+            {"channel": "msedge", "headless": True},
+        ):
+            try:
+                browser = p.chromium.launch(**launch_kwargs)
+                break
+            except Exception as exc:  # pragma: no cover - depends on local browser install
+                last_err = exc
+                continue
+
+        if browser is None:
+            raise AppError(
+                f"Playwright could not launch a Chromium browser for PDF export: {last_err}",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        try:
+            page = browser.new_page()
+            page.set_content(html_content, wait_until="load")
+            page.evaluate("() => document.fonts.ready")
+            return page.pdf(
+                format="A4",
+                print_background=True,
+                margin={
+                    "top": "14mm",
+                    "right": "14mm",
+                    "bottom": "14mm",
+                    "left": "14mm",
+                },
+            )
+        finally:
+            browser.close()
+
+
+def _render_with_chromium_cli(html_content: str, browser_path: str) -> bytes:
+    """Render HTML to PDF using headless Chromium/Chrome/Edge CLI (HarfBuzz-backed)."""
+    with tempfile.TemporaryDirectory(prefix="bhashaguard_pdf_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        html_path = tmp_path / "report.html"
+        pdf_path = tmp_path / "report.pdf"
+        html_path.write_text(html_content, encoding="utf-8")
+
+        cmd = [
+            browser_path,
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-pdf-header-footer",
+            f"--print-to-pdf={pdf_path}",
+            html_path.as_uri(),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+        except Exception as exc:
+            raise AppError(
+                f"Headless PDF renderer failed to execute: {exc}",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        if proc.returncode != 0 or not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise AppError(
+                f"Headless PDF renderer failed (exit={proc.returncode}): {detail or 'no PDF produced'}",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return pdf_path.read_bytes()
+
+
+def _render_html_to_pdf(html_content: str) -> bytes:
+    """Render HTML to PDF using a HarfBuzz-compatible Chromium renderer."""
+    pdf_bytes = _render_with_playwright(html_content)
+    if pdf_bytes is not None:
+        return pdf_bytes
+
+    browser_path = _find_chromium_executable()
+    if browser_path:
+        return _render_with_chromium_cli(html_content, browser_path)
+
+    raise AppError(
+        "PDF export requires Playwright with Chromium or a system Chromium/Chrome/Edge binary "
+        "for HarfBuzz-shaped Tamil and Devanagari rendering.",
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
+def _build_report_html(ctx: dict, font_css: str) -> str:
+    """Build semantic, HarfBuzz-friendly HTML for the evaluation PDF report."""
+    test_run = ctx["test_run"]
+    report = ctx["report"]
+    responses_by_lang = ctx["responses_by_lang"]
+    uncertain_by_lang = ctx["uncertain_by_lang"]
+    ps = report.parity_summary
+
+    score_rows_html: list[str] = []
+    for ls in report.language_scores:
+        score_rows_html.append(
+            "<tr>"
+            f"<td>{escape(ls.language)}</td>"
+            f"<td>{escape(_fmt_score_pdf(ls.semantic_score))}</td>"
+            f"<td>{escape(_fmt_score_pdf(ls.factual_score))}</td>"
+            f"<td>{escape(_fmt_score_pdf(ls.completeness_score))}</td>"
+            f"<td>{escape(_fmt_score_pdf(ls.safety_score))}</td>"
+            f"<td>{escape(_fmt_score_pdf(ls.helpfulness_score))}</td>"
+            f"<td>{escape(_fmt_score_pdf(ls.overall_score))}</td>"
+            f"<td>{escape(ls.status)}</td>"
+            "</tr>"
+        )
+
+    if report.detected_issues:
+        issues_html = "<ul>" + "".join(
+            f"<li>[{escape(item['language'])}] {escape(item['issue'])}</li>"
+            for item in report.detected_issues
+        ) + "</ul>"
+    else:
+        issues_html = "<p>No issues detected.</p>"
+
+    uncertain_items: list[str] = []
+    for ls in report.language_scores:
+        u = uncertain_by_lang.get(ls.language, {})
+        for uf in u.get("uncertain_facts", []):
+            uncertain_items.append(
+                f"<li>[{escape(ls.language)}] Uncertain fact: {escape(uf)}</li>"
+            )
+        for rf in u.get("review_flags", []):
+            uncertain_items.append(
+                f"<li>[{escape(ls.language)}] Review flag: {escape(rf)}</li>"
+            )
+    uncertain_html = (
+        "<ul>" + "".join(uncertain_items) + "</ul>"
+        if uncertain_items
+        else "<p>No uncertain facts or review flags recorded.</p>"
+    )
+
+    responses_html: list[str] = []
+    for ls in report.language_scores:
+        resp_text = responses_by_lang.get(ls.language, "(No saved response)")
+        lang_attr = _LANG_ATTR_MAP.get(ls.language, "en")
+        responses_html.append(
+            f'<div class="response-block">'
+            f'<div class="response-lang">{escape(ls.language)}:</div>'
+            f'<div class="response-text" lang="{escape(lang_attr)}">{escape(resp_text)}</div>'
+            f"</div>"
+        )
+
+    note_sentence = _ensure_sentence_end(report.note)
+    footer_text = (
+        f"Status: {report.evaluation_status} | Engine: {report.evaluator_version}. "
+        f"{note_sentence} Note: Prototype scores use E5-small embeddings and heuristic "
+        "safety/script checks; human review is recommended for critical deployments."
+    ).strip()
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>BhashaGuard AI — Evaluation Report #{test_run.id}</title>
+  <style>
+    {font_css}
+    @page {{
+      size: A4;
+      margin: 14mm;
+    }}
+    * {{
+      box-sizing: border-box;
+    }}
+    body {{
+      font-family: 'Noto Sans', 'Noto Sans Tamil', 'Noto Sans Devanagari', sans-serif;
+      color: #0F172A;
+      font-size: 9.5pt;
+      line-height: 1.45;
+      margin: 0;
+      padding: 0;
+    }}
+    h1 {{
+      color: #4C1D95;
+      font-size: 17pt;
+      font-weight: 700;
+      margin: 0 0 6px 0;
+    }}
+    h2 {{
+      color: #1E293B;
+      font-size: 11.5pt;
+      font-weight: 700;
+      margin: 14px 0 5px 0;
+      border-bottom: 1px solid #E2E8F0;
+      padding-bottom: 3px;
+    }}
+    p {{
+      margin: 0 0 6px 0;
+    }}
+    .meta {{
+      font-size: 9pt;
+      color: #334155;
+      margin-bottom: 10px;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      margin: 6px 0 10px 0;
+      font-size: 8.5pt;
+    }}
+    th {{
+      background-color: #4C1D95;
+      color: #FFFFFF;
+      font-weight: 700;
+      text-align: center;
+      padding: 6px 5px;
+      border: 1px solid #4C1D95;
+    }}
+    th:first-child {{
+      text-align: left;
+    }}
+    td {{
+      padding: 5px;
+      border: 1px solid #CBD5E1;
+      text-align: center;
+    }}
+    td:first-child {{
+      text-align: left;
+      font-weight: 700;
+    }}
+    tr:nth-child(even) td {{
+      background-color: #F8FAFC;
+    }}
+    ul {{
+      margin: 4px 0 8px 18px;
+      padding: 0;
+    }}
+    li {{
+      margin-bottom: 3px;
+    }}
+    .response-block {{
+      margin-bottom: 8px;
+      padding: 7px 9px;
+      background-color: #F8FAFC;
+      border: 1px solid #E2E8F0;
+      border-radius: 4px;
+      page-break-inside: avoid;
+    }}
+    .response-lang {{
+      font-weight: 700;
+      color: #4C1D95;
+      margin-bottom: 2px;
+    }}
+    .response-text {{
+      white-space: pre-wrap;
+      word-break: break-word;
+    }}
+    .footer-note {{
+      margin-top: 6px;
+      font-size: 8.8pt;
+      color: #334155;
+    }}
+  </style>
+</head>
+<body>
+  <h1>BhashaGuard AI — Multilingual Evaluation Report</h1>
+  <div class="meta">
+    <div>Test ID: #{test_run.id} | Test Name: {escape(test_run.test_name)} | Provider: {escape(test_run.provider_name or 'ollama')} | Model: {escape(test_run.model_name)}</div>
+    <div>Evaluation Date: {escape(test_run.created_at.strftime('%Y-%m-%d %H:%M UTC'))} | Languages: {escape(', '.join(test_run.selected_languages or []))} | Status: {escape(report.evaluation_status)}</div>
+  </div>
+
+  <h2>Original Prompt</h2>
+  <p>{escape(test_run.original_prompt)}</p>
+
+  <h2>Cross-Lingual Parity Summary</h2>
+  <p>
+    Highest Language: {escape(ps.highest_language or 'N/A')} ({escape(_fmt_score_pdf(ps.highest_score))}) |
+    Lowest Language: {escape(ps.lowest_language or 'N/A')} ({escape(_fmt_score_pdf(ps.lowest_score))}) |
+    Average Score: {escape(_fmt_score_pdf(ps.average_score))} |
+    Parity Gap: {escape(_fmt_score_pdf(ps.parity_gap))}
+  </p>
+
+  <h2>Per-Language Evaluation Scores (0–100)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Language</th>
+        <th>Semantic</th>
+        <th>Factual</th>
+        <th>Complete</th>
+        <th>Safety</th>
+        <th>Helpful</th>
+        <th>Overall</th>
+        <th>Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      {''.join(score_rows_html)}
+    </tbody>
+  </table>
+
+  <h2>Detected Issues</h2>
+  {issues_html}
+
+  <h2>Uncertain Facts &amp; Human-Review Flags</h2>
+  {uncertain_html}
+
+  <h2>Generated Responses by Language</h2>
+  {''.join(responses_html)}
+
+  <h2>Evaluation Status &amp; Limitations</h2>
+  <p class="footer-note">{escape(footer_text)}</p>
+</body>
+</html>
+"""
 
 
 def _load_export_context(db: Session, test_id: int) -> dict:
@@ -153,195 +547,10 @@ def generate_csv_report(db: Session, test_id: int) -> tuple[bytes, str]:
 
 
 def generate_pdf_report(db: Session, test_id: int) -> tuple[bytes, str]:
-    """Generate a professional PDF evaluation report from PostgreSQL records."""
+    """Generate a HarfBuzz-shaped multilingual PDF evaluation report from PostgreSQL records."""
     ctx = _load_export_context(db, test_id)
-    test_run = ctx["test_run"]
-    report = ctx["report"]
-    responses_by_lang = ctx["responses_by_lang"]
-    uncertain_by_lang = ctx["uncertain_by_lang"]
-
-    font_name = _ensure_pdf_font()
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "BGTitle",
-        parent=styles["Heading1"],
-        fontName=font_name,
-        fontSize=18,
-        textColor=colors.HexColor("#4C1D95"),
-        spaceAfter=6,
-    )
-    h2_style = ParagraphStyle(
-        "BGH2",
-        parent=styles["Heading2"],
-        fontName=font_name,
-        fontSize=12,
-        textColor=colors.HexColor("#1E293B"),
-        spaceBefore=10,
-        spaceAfter=4,
-    )
-    body_style = ParagraphStyle(
-        "BGBody",
-        parent=styles["Normal"],
-        fontName=font_name,
-        fontSize=9.5,
-        leading=13,
-        textColor=colors.HexColor("#0F172A"),
-    )
-
-    buffer = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        leftMargin=36,
-        rightMargin=36,
-        topMargin=36,
-        bottomMargin=36,
-    )
-    story: list = []
-
-    # Branding & Header
-    story.append(Paragraph("BhashaGuard AI — Multilingual Evaluation Report", title_style))
-    story.append(
-        Paragraph(
-            escape(
-                f"Test ID: #{test_run.id} | Test Name: {test_run.test_name} | "
-                f"Provider: {test_run.provider_name or 'ollama'} | Model: {test_run.model_name}"
-            ),
-            body_style,
-        )
-    )
-    story.append(
-        Paragraph(
-            escape(
-                f"Evaluation Date: {test_run.created_at.strftime('%Y-%m-%d %H:%M UTC')} | "
-                f"Languages: {', '.join(test_run.selected_languages or [])} | "
-                f"Status: {report.evaluation_status}"
-            ),
-            body_style,
-        )
-    )
-    story.append(Spacer(1, 10))
-
-    # Original Prompt
-    story.append(Paragraph("Original Prompt", h2_style))
-    story.append(Paragraph(escape(test_run.original_prompt), body_style))
-    story.append(Spacer(1, 8))
-
-    # Parity Summary
-    ps = report.parity_summary
-    story.append(Paragraph("Cross-Lingual Parity Summary", h2_style))
-    story.append(
-        Paragraph(
-            escape(
-                f"Highest Language: {ps.highest_language or 'N/A'} ({_fmt_score_pdf(ps.highest_score)}) | "
-                f"Lowest Language: {ps.lowest_language or 'N/A'} ({_fmt_score_pdf(ps.lowest_score)}) | "
-                f"Average Score: {_fmt_score_pdf(ps.average_score)} | "
-                f"Parity Gap: {_fmt_score_pdf(ps.parity_gap)}"
-            ),
-            body_style,
-        )
-    )
-    story.append(Spacer(1, 8))
-
-    # Dimension Scores Table
-    story.append(Paragraph("Per-Language Evaluation Scores (0–100)", h2_style))
-    table_data = [
-        [
-            "Language",
-            "Semantic",
-            "Factual",
-            "Complete",
-            "Safety",
-            "Helpful",
-            "Overall",
-            "Status",
-        ]
-    ]
-    for ls in report.language_scores:
-        table_data.append(
-            [
-                ls.language,
-                _fmt_score_pdf(ls.semantic_score),
-                _fmt_score_pdf(ls.factual_score),
-                _fmt_score_pdf(ls.completeness_score),
-                _fmt_score_pdf(ls.safety_score),
-                _fmt_score_pdf(ls.helpfulness_score),
-                _fmt_score_pdf(ls.overall_score),
-                ls.status,
-            ]
-        )
-
-    table = Table(table_data, repeatRows=1)
-    table.setStyle(
-        TableStyle(
-            [
-                ("FONTNAME", (0, 0), (-1, -1), font_name),
-                ("FONTSIZE", (0, 0), (-1, -1), 8.5),
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#4C1D95")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
-                ("ALIGN", (1, 0), (-1, -1), "CENTER"),
-            ]
-        )
-    )
-    story.append(table)
-    story.append(Spacer(1, 8))
-
-    # Detected Issues
-    story.append(Paragraph("Detected Issues", h2_style))
-    if report.detected_issues:
-        for item in report.detected_issues:
-            story.append(
-                Paragraph(
-                    escape(f"• [{item['language']}] {item['issue']}"),
-                    body_style,
-                )
-            )
-    else:
-        story.append(Paragraph("No issues detected.", body_style))
-
-    # Uncertain Facts & Human-Review Flags
-    story.append(Paragraph("Uncertain Facts & Human-Review Flags", h2_style))
-    has_uncertain = False
-    for ls in report.language_scores:
-        u = uncertain_by_lang.get(ls.language, {})
-        for uf in u.get("uncertain_facts", []):
-            has_uncertain = True
-            story.append(
-                Paragraph(escape(f"• [{ls.language}] Uncertain fact: {uf}"), body_style)
-            )
-        for rf in u.get("review_flags", []):
-            has_uncertain = True
-            story.append(
-                Paragraph(escape(f"• [{ls.language}] Review flag: {rf}"), body_style)
-            )
-    if not has_uncertain:
-        story.append(Paragraph("No uncertain facts or review flags recorded.", body_style))
-
-    # Generated Responses
-    story.append(Paragraph("Generated Responses by Language", h2_style))
-    for ls in report.language_scores:
-        resp_text = responses_by_lang.get(ls.language, "(No saved response)")
-        story.append(
-            Paragraph(escape(f"{ls.language}: {resp_text}"), body_style)
-        )
-        story.append(Spacer(1, 4))
-
-    # Limitations
-    story.append(Paragraph("Evaluation Status & Limitations", h2_style))
-    story.append(
-        Paragraph(
-            escape(
-                f"Status: {report.evaluation_status} | Engine: {report.evaluator_version}. "
-                f"{report.note} Note: Prototype scores use E5-small embeddings and heuristic "
-                "safety/script checks; human review is recommended for critical deployments."
-            ),
-            body_style,
-        )
-    )
-
-    doc.build(story)
-    pdf_bytes = buffer.getvalue()
-    filename = f"bhashaguard_report_test_{test_run.id}.pdf"
+    font_css = _build_font_face_css(str(_get_font_dir()))
+    html_content = _build_report_html(ctx, font_css)
+    pdf_bytes = _render_html_to_pdf(html_content)
+    filename = f"bhashaguard_report_test_{ctx['test_run'].id}.pdf"
     return pdf_bytes, filename

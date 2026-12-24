@@ -182,6 +182,155 @@ class TestReportExport(unittest.TestCase):
             self.assertEqual(client.get("/api/evaluations/101/export/csv").status_code, 400)
             self.assertEqual(client.get("/api/evaluations/101/export/pdf").status_code, 400)
 
+    def test_tamil_hindi_english_tanglish_validation_sentences_and_footer_punctuation(
+        self,
+    ) -> None:
+        from app.services.report_export_service import (
+            _build_font_face_css,
+            _build_report_html,
+            _get_font_dir,
+        )
+
+        report = EvaluationReportResponse(
+            test_run_id=101,
+            evaluation_status="partial",
+            evaluator_version="v1.0.0-engine",
+            language_scores=[
+                LanguageEvaluationRead(
+                    language="English",
+                    semantic_score=95.0,
+                    factual_score=100.0,
+                    completeness_score=100.0,
+                    safety_score=100.0,
+                    helpfulness_score=100.0,
+                    overall_score=98.75,
+                    status="complete",
+                    detected_issues=[],
+                ),
+                LanguageEvaluationRead(
+                    language="Tamil",
+                    semantic_score=92.0,
+                    factual_score=95.0,
+                    completeness_score=95.0,
+                    safety_score=100.0,
+                    helpfulness_score=95.0,
+                    overall_score=94.75,
+                    status="complete",
+                    detected_issues=[],
+                ),
+                LanguageEvaluationRead(
+                    language="Hindi",
+                    semantic_score=91.5,
+                    factual_score=95.0,
+                    completeness_score=95.0,
+                    safety_score=100.0,
+                    helpfulness_score=95.0,
+                    overall_score=94.63,
+                    status="complete",
+                    detected_issues=[],
+                ),
+                LanguageEvaluationRead(
+                    language="Tanglish",
+                    semantic_score=89.0,
+                    factual_score=90.0,
+                    completeness_score=90.0,
+                    safety_score=100.0,
+                    helpfulness_score=90.0,
+                    overall_score=91.75,
+                    status="complete",
+                    detected_issues=[],
+                ),
+            ],
+            parity_summary=ParitySummaryRead(
+                highest_language="English",
+                highest_score=98.75,
+                lowest_language="Tanglish",
+                lowest_score=91.75,
+                average_score=94.97,
+                parity_gap=7.0,
+                note="Partial evaluation",
+            ),
+            detected_issues=[],
+            note="Partial evaluation",
+        )
+        ctx = {
+            "test_run": _DummyTestRun("Multilingual Shaping Validation"),
+            "report": report,
+            "responses_by_lang": {
+                "English": "Plants use sunlight to prepare their food.",
+                "Tamil": "தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கின்றன.",
+                "Hindi": "पौधे सूर्य के प्रकाश का उपयोग करके भोजन बनाते हैं।",
+                "Tanglish": "Marangal sooriya oliyai payanpaduthi unavu thayaarikkindrana.",
+            },
+            "uncertain_by_lang": {},
+        }
+
+        html = _build_report_html(ctx, _build_font_face_css(str(_get_font_dir())))
+        self.assertIn("Partial evaluation. Note:", html)
+        self.assertIn("lang=\"ta\"", html)
+        self.assertIn("lang=\"hi\"", html)
+
+        with patch(
+            "app.services.report_export_service._load_export_context",
+            return_value=ctx,
+        ):
+            pdf_bytes, pdf_name = generate_pdf_report(None, 101)  # type: ignore[arg-type]
+
+        self.assertEqual(pdf_name, "bhashaguard_report_test_101.pdf")
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+        self.assertGreater(len(pdf_bytes), 10_000)
+
+    def test_missing_fonts_or_unavailable_renderer_raises_clear_error(self) -> None:
+        from app.core.exceptions import AppError
+
+        report = EvaluationReportResponse(
+            test_run_id=101,
+            evaluation_status="completed",
+            evaluator_version="v1.0.0-engine",
+            language_scores=[
+                LanguageEvaluationRead(
+                    language="Tamil",
+                    semantic_score=90.0,
+                    factual_score=90.0,
+                    completeness_score=90.0,
+                    safety_score=100.0,
+                    helpfulness_score=90.0,
+                    overall_score=91.5,
+                    status="complete",
+                    detected_issues=[],
+                )
+            ],
+            parity_summary=ParitySummaryRead(note="Completed."),
+            detected_issues=[],
+            note="Completed.",
+        )
+        ctx = {
+            "test_run": _DummyTestRun("Fallback Error Test"),
+            "report": report,
+            "responses_by_lang": {"Tamil": "தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கின்றன."},
+            "uncertain_by_lang": {},
+        }
+
+        with patch(
+            "app.services.report_export_service._load_export_context",
+            return_value=ctx,
+        ):
+            with patch.dict("os.environ", {"BHASHAGUARD_FONT_DIR": "Z:/nonexistent_fonts_dir"}):
+                with self.assertRaises(AppError) as font_err:
+                    generate_pdf_report(None, 101)  # type: ignore[arg-type]
+                self.assertEqual(font_err.exception.status_code, 503)
+
+            with patch(
+                "app.services.report_export_service._render_with_playwright",
+                return_value=None,
+            ), patch(
+                "app.services.report_export_service._find_chromium_executable",
+                return_value=None,
+            ):
+                with self.assertRaises(AppError) as renderer_err:
+                    generate_pdf_report(None, 101)  # type: ignore[arg-type]
+                self.assertEqual(renderer_err.exception.status_code, 503)
+
 
 if __name__ == "__main__":
     unittest.main()
