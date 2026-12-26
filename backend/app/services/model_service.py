@@ -28,9 +28,24 @@ PROTOTYPE_LANGUAGES: list[LanguageInfo] = [
     ),
 ]
 
-_FALLBACK_OLLAMA_MODELS = ["qwen2.5:1.5b-instruct", "qwen2.5:3b-instruct"]
-_GEMINI_CANDIDATE_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro"]
-_GROQ_CANDIDATE_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+_FALLBACK_OLLAMA_MODELS = ["qwen2.5:1.5b-instruct", "qwen2.5:7b-instruct"]
+_GEMINI_CANDIDATE_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+]
+_GROQ_CANDIDATE_MODELS = ["qwen/qwen3.8-27b", "allam-2-7b"]
+
+
+def _filter_verified_models(
+    listed_models: list[str], verified_allowlist: list[str]
+) -> list[str]:
+    """Keep only verified text-generation models from the provider's dynamic list."""
+    if not listed_models:
+        return list(verified_allowlist)
+    listed_set = set(listed_models)
+    filtered = [m for m in verified_allowlist if m in listed_set]
+    return filtered or list(verified_allowlist)
 
 
 async def get_available_models() -> list[ModelInfo]:
@@ -56,7 +71,9 @@ async def get_available_models() -> list[ModelInfo]:
         )
 
     gemini_info = statuses["gemini"]
-    gemini_models = gemini_info["available_models"] or _GEMINI_CANDIDATE_MODELS
+    gemini_models = _filter_verified_models(
+        gemini_info["available_models"], _GEMINI_CANDIDATE_MODELS
+    )
     for model_id in gemini_models:
         models.append(
             ModelInfo(
@@ -75,7 +92,9 @@ async def get_available_models() -> list[ModelInfo]:
         )
 
     groq_info = statuses["groq"]
-    groq_models = groq_info["available_models"] or _GROQ_CANDIDATE_MODELS
+    groq_models = _filter_verified_models(
+        groq_info["available_models"], _GROQ_CANDIDATE_MODELS
+    )
     for model_id in groq_models:
         models.append(
             ModelInfo(

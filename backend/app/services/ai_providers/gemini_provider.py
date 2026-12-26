@@ -4,7 +4,7 @@ from google.genai.errors import APIError
 from app.core.config import get_settings
 from app.services.ai_providers.base import AIProviderResponse, BaseAIProvider
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 class GeminiProvider(BaseAIProvider):
